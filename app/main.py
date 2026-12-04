@@ -395,21 +395,41 @@ def create_app(
         as_of = _parse_as_of(at_minute)
         return StatsResponse(**s.query(route.strip(), as_of=as_of))
 
-    @app.get("/v1/routes", tags=["query"], summary="列出所有有数据或已配置的路由")
-    def list_routes(request: Request) -> dict:
+    @app.get(
+        "/v1/routes",
+        tags=["query"],
+        summary="路由总览：同一时点快照列出路由（同一五分钟窗口，含配置/请求数/5xx）",
+    )
+    def list_routes(
+        request: Request,
+        at_minute: Optional[str] = Query(
+            None,
+            description="可选：以该纪元分钟/ISO 时间作为“当前分钟”只读回看（与 stats 接口语义一致）",
+        ),
+    ) -> dict:
         s = _store(request)
+        as_of = _parse_as_of(at_minute)
+        # One point-in-time snapshot: the clock, route list, configs and raw
+        # cells are all sampled together, so every row reports against the same
+        # five-minute window even across a minute rollover or a concurrent
+        # admin reset / demo reseed.
+        overview = s.overview(as_of=as_of)
         items = []
-        for route in s.list_routes():
-            stats = s.query(route)
+        for stats in overview["routes"]:
             items.append(
                 {
-                    "route": route,
+                    "route": stats["route"],
                     "config": stats["config"],
                     "totals": stats["totals"],
                     "reconciliation": {"match": stats["reconciliation"]["match"]},
                 }
             )
-        return {"routes": items, "count": len(items)}
+        return {
+            # The exact five-minute window used by every row in this response.
+            "window": overview["window"],
+            "routes": items,
+            "count": len(items),
+        }
 
     # ------------------------------------------------------------ demo
     @app.post(

@@ -71,8 +71,8 @@
 │   ├── main.py            # FastAPI 工厂 create_app(clock_minute=...)、路由、Pydantic 模型、demo/reset
 │   └── static/swagger/    # 本地化的 Swagger UI 5.18 资产（/docs 不依赖 CDN，离线可用）
 ├── scripts/
-│   ├── selfcheck.py       # 确定性自测：TestClient + 假时钟，13 组检查（含换名单/到期/随机/并发）
-│   ├── live_check.py      # 对真实运行的服务器做 HTTP 活测；--expiry 用真实时钟等约 5 分钟验证到期
+│   ├── selfcheck.py       # 确定性自测：TestClient + 假时钟，17 组检查（换名单/到期/随机/并发 + 总览时点一致性）
+│   ├── live_check.py      # 对真实运行的服务器做 HTTP 活测：快速 25 项；--expiry 另加 4 项真实墙钟到期验证
 │   └── demo.sh            # curl 分步演示（seed → 查询 → 改 K/名单 → 再查 → 上报）
 ├── requirements.txt       # 与实测一致的版本钉选
 ├── Dockerfile             # python:3.11-slim + uvicorn + HEALTHCHECK
@@ -205,15 +205,68 @@ python3 -m venv .venv                       # 若 ensurepip 缺失：python3 -m 
 > `K=2 + [vip, alpha]` 后，`customers` 只剩前两者，`other` 变为 `18/5`，
 > `reconciliation` 仍 `match=true`。
 
-其他：`GET /v1/routes`（路由清单+配置+总量）、`GET /v1/clock`（当前分钟与窗口）、
+其他：`GET /v1/routes`（路由总览，见下节）、`GET /v1/clock`（当前分钟与窗口）、
 `GET /healthz`、`POST /v1/demo/seed`、`POST /v1/admin/reset`（清空内存，演示/自测用）。
 
+### `GET /v1/routes`（值班总览，同一时点快照）
+
+值班员用这个接口决定要排查哪条路由，因此它对**时点一致性**有专门保证：
+
+- **同一五分钟窗口**：响应在一次请求里只读一次时钟，顶层 `window` 标明本次使用的
+  五分钟窗口（`as_of_minute / from_minute / to_minute / minutes / bucket_count`），
+  所有路由行的配置、请求数、5xx 都取自该窗口的同一时点——分钟切换发生在汇总途中也
+  不会出现两行各按不同窗口计数；
+- **清空/重灌不混行**：路由集合、各路由配置与原始分钟单元格在同一个短临界区内复制
+  成快照后才汇总，并发 `POST /v1/admin/reset` 或 `POST /v1/demo/seed` 时，一次响应
+  要么全是变更前、要么全是变更后，不会出现新旧行混杂；
+- **清单规则**：显式配置过的路由即使窗口内零流量也始终列出（`totals` 为 0、对账仍
+  为 true）；其余路由只在窗口内确有流量（至少一个分钟桶）时列出，流量全部过期后自动
+  从总览消失；
+- **汇总不阻塞上报**：锁内只做快照复制，分区聚合（O(客户数×分钟数)）在锁外的副本上
+  进行；大路由正在汇总时，其他路由的 `POST /v1/records` 照常受理；
+- 行内字段保持不变（`route / config / totals / reconciliation.match`），仅在响应顶层
+  新增 `window`，并支持与 stats 同义的 `?at_minute=` 只读回看。
+
+```json
+{
+  "window": { "as_of_minute": 29939541, "from_minute": 29939537, "to_minute": 29939541,
+              "minutes": [29939537, "...", 29939541], "bucket_count": 5 },
+  "routes": [
+    { "route": "order-api", "config": { "...": "与单路由 stats 完全一致" },
+      "totals": { "requests": 48, "errors_5xx": 10 }, "reconciliation": { "match": true } },
+    { "route": "zero-traffic", "config": { "source": "explicit", "...": "..." },
+      "totals": { "requests": 0, "errors_5xx": 0 }, "reconciliation": { "match": true } }
+  ],
+  "count": 2
+}
+```
+
 ## 7. 自测与实测结果
+
+### 7.0 本次修复（GET /v1/routes 总览）的针对验证
+
+修复前先用旧代码复现了两个线上隐患（复现脚本在工作区外，避免污染交付目录）：
+
+1. **跨分钟混窗**：用“首次读数返回 T、其后返回 T+1”的翻转时钟调用旧总览，
+   一次响应内三条路由的 `as_of_minute` 分别为 `30000000 / 30000001 / 30000001`，
+   即两行按新窗口、一行按旧窗口计数；
+2. **清空时新旧混杂**：在旧端点逐路由查询循环的首行读完后触发 `reset()`，
+   同一响应里 `hot-a=6`（清空前快照）而 `hot-b=0`（清空后读取），构成半新半旧的混合行。
+
+修复后针对四点需求新增确定性自测（`scripts/selfcheck.py` 第 9 节，假时钟+门控线程）：
+
+- 显式配置零流量路由始终列出；纯流量路由数据过期后自动消失；`at_minute` 回看一致；
+- 翻转时钟下总览把全部行钉在首次读取的同一五分钟窗口，且每行与同窗口 stats 等值；
+- 门控让 `reset()` 恰好落在快照之后、聚合途中：响应仍是完整的清空前快照（两行计数
+  6/4 全保留且全部对账通过），下一次总览才反映清空后的空世界；
+- 400 客户的大路由聚合途中（人为 sleep 0.4s），另一路由的 ingest 在 0.25s 内完成，
+  证明聚合已移到锁外、不再阻塞上报。
 
 ### 7.1 确定性自测 `scripts/selfcheck.py`（TestClient + 注入假时钟，秒级）
 
 命令：`.venv/bin/python scripts/selfcheck.py`
-结果：**13 组检查全部 PASS，`SELFCHECK_PASS`，退出码 0**。覆盖：
+结果：**17 组检查全部 PASS，`SELFCHECK_PASS`，退出码 0**（原 13 组 + 总览新增 4 组）。
+原有 13 组覆盖：
 
 1. `/healthz`、`/docs`（Swagger UI）、`/openapi.json` 路径齐全、`/`→`/docs` 307；
 2. 窗口边界：`now` 与 `now-4` 受理、`now-3` 的迟到记录受理、`now-5` 与未来分钟
@@ -238,10 +291,24 @@ python3 -m venv .venv                       # 若 ensurepip 缺失：python3 -m 
 ### 7.2 真实 Uvicorn HTTP 活测 `scripts/live_check.py`
 
 命令：`.venv/bin/python scripts/live_check.py`（对 `http://127.0.0.1:8000`）
-结果：**15 项全部 PASS，`LIVE_CHECK_PASS`，退出码 0**。在真实进程、真实 socket、
-真实 Pydantic/响应序列化下复现换名单分区（46/10 场景；提升 `reg-mid` 保留
-`m0-1` 的 8 笔）、`m0-5` 真实时钟拒收，以及 6 上报线程（720 笔）+ 1 配置线程
-（40 次合法切换）+ 3 查询线程持续轮询期间 **0 个 HTTP 错误、所有查询对账**。
+结果：**25 项全部 PASS，`LIVE_CHECK_PASS`，退出码 0**（原快速阶段 15 项 + 总览专项
+10 项）。在真实进程、真实 socket、真实 Pydantic/响应序列化下复现换名单分区（46/10
+场景；提升 `reg-mid` 保留 `m0-1` 的 8 笔）、`m0-5` 真实时钟拒收，以及 6 上报线程
+（720 笔）+ 1 配置线程（40 次合法切换）+ 3 查询线程持续轮询期间 **0 个 HTTP 错误、
+所有查询对账**。总览专项验证了：零流量显式路由列出、行字段保持原样、顶层五分钟窗口
+标注、每行与同窗口 stats 等值、`at_minute` 回看、非法 `at_minute` 返回 422，以及
+3 个总览轮询线程在持续 reset/reseed（200+ 代）下每个响应都内部自洽。
+
+### 7.2.1 真实墙钟跨分钟与清空竞态（工作区外的临时脚本，针对本次修复）
+
+- **跨分钟**：在分钟切换前 2 秒起以 50ms 间隔密集轮询 `GET /v1/routes` 共约 9 秒，
+  捕获到切换前后两个窗口（如 `29939533..29939537` → `29939534..29939538`）的
+  157 个响应；每个响应内部所有行共享同一窗口、全部 `reconciliation.match=true`，
+  边界桶（`now-4` 的 4 笔）在切换后精确老化、显式配置路由零流量保留，纯流量路由在
+  其桶全部出窗后（`at_minute=now+5` 回看验证）从总览消失；
+- **清空竞态**：4 个总览线程 + 269 代 reset/reseed/写入并发，未出现任何半新半旧响应、
+  未出现 5xx；`/docs` 仍渲染本地化 Swagger UI，`/openapi.json` 中 `/v1/routes` 带
+  `at_minute` 参数，静态 bundle/css 正常返回。
 
 ### 7.3 `scripts/demo.sh` 端到端走查（8001 实例实录）
 
@@ -290,33 +357,59 @@ vip-troubleshoot now: 21 requests / 5 5xx   # 上报一笔 503 后
 
 ## 8. 完成前核对的实际改动
 
-- 新增源码：`app/__init__.py`、`app/timeutil.py`、`app/store.py`（377 行）、
-  `app/main.py`（约 500 行，含 10 个 HTTP 路径与中文 OpenAPI 说明）；
-- 新增离线文档资产：`app/static/swagger/`（Swagger UI 5.18.2 的 bundle/css/
-  favicon，由 npm 官方 tarball 解包取 4 个文件，CSS 无外部 URL 依赖）；
-- 新增部署：`Dockerfile`、`docker-compose.yml`、`requirements.txt`、
+### 8.1 本次总览修复改动（在既有平台档案之上）
+
+- `app/store.py`
+  - 把原 `query()` 拆成 **锁内快照** `_snapshot_route_locked()`（深拷贝原始
+    `route→customer→minute→[req,5xx]` 单元格，临界区只做内存复制）与 **锁外纯函数
+    分区** `_build_query()`；`query()` 的输入输出契约完全不变，原有 13 组自测无需
+    改动即全绿；
+  - 新增 `overview(as_of=None)`：只读一次时钟确定五分钟窗口，在同一个锁持有期内复制
+    全部候选路由的配置与单元格，并按“显式配置 **或** 窗口内有流量”过滤路由；聚合在
+    锁外逐路由进行，因此大路由汇总不再阻塞其他路由上报；
+- `app/main.py`
+  - `GET /v1/routes` 改为调用 `store.overview()`：保留每行原有字段
+    （`route/config/totals/reconciliation.match`），顶层新增本次使用的五分钟窗口
+    `window`，并新增与 stats 同义的 `?at_minute=` 回看参数（非法值返回 422
+    `BAD_AS_OF`）；
+- `scripts/selfcheck.py`：新增第 9 节 4 组确定性检查（可见性规则、翻转时钟单窗口、
+    reset 门控快照一致性、聚合不阻塞他路由上报），总数 13 → **17 组**；
+- `scripts/live_check.py`：新增总览专项 10 项 HTTP 检查（含 3 线程 × 200+ 代
+    reset/reseed 竞态），快速阶段 15 → **25 项**；
+- `README.md`：补充 `/v1/routes` 总览语义小节（第 6 节）与本次实测记录（7.0、7.2.1）。
+
+未改动：`timeutil.py`、ingest/配置/stats 接口的行为、Dockerfile、docker-compose.yml、
+requirements.txt、Swagger 静态资产、`scripts/demo.sh`。
+
+### 8.2 核对方式与结论
+
+- `python -m py_compile` 全部源码/脚本通过；
+- `scripts/selfcheck.py` → **17/17 PASS，SELFCHECK_PASS**（旧 13 组零改动全绿，
+  新 4 组针对本次修复；另已验证新测试在旧代码上全部失败，确认为有效回归测试）；
+- 真实 Uvicorn + `scripts/live_check.py` 快速阶段 → **25/25 PASS，LIVE_CHECK_PASS**；
+- 真实墙钟跨分钟轮询（工作区外临时脚本）→ 捕获分钟切换前后 157 个响应，窗口标注、
+  边界桶老化、显式路由零流量保留、纯流量路由出窗消失全部符合预期；
+- 真实 HTTP 清空竞态（269 代 reset/reseed + 4 总览线程）→ 无混合行、无 5xx；
+- `curl /docs` 200 且 HTML 引用 `/static/swagger/...`；`/openapi.json` 仍含全部
+  10 条路径，`/v1/routes` 已登记 `at_minute` 参数；
+- `docker-compose.yml` 经 PyYAML 解析与结构断言（端口、build、healthcheck、环境
+  变量）；Dockerfile 健康检查单行命令对运行中的服务实跑退出码 0；
+- 到期（expiry）相关逻辑本次未改动，确定性自测中的到期两组检查仍通过；既有
+  `expiry-live-result.log` 为上一轮墙钟实测产物，本次未重跑约 5 分钟的 `--expiry`
+  长测（无相关代码变更）。
+
+### 8.3 首轮交付的文件清单（平台档案，保留备查）
+
+- 源码：`app/__init__.py`、`app/timeutil.py`、`app/store.py`、`app/main.py`
+  （10 个 HTTP 路径与中文 OpenAPI 说明）；
+- 离线文档资产：`app/static/swagger/`（Swagger UI 5.18.2 的 bundle/css/favicon，
+  由 npm 官方 tarball 解包取 4 个文件，CSS 无外部 URL 依赖）；
+- 部署：`Dockerfile`、`docker-compose.yml`、`requirements.txt`、
   `.dockerignore`、`.gitignore`；
-- 新增测试/演示：`scripts/selfcheck.py`（506 行，13 组检查）、
-  `scripts/live_check.py`（273 行，快速 15 项 + `--expiry` 4 项）、
-  `scripts/demo.sh`（54 行 curl 走查）；
-- 验证产物：`demo-transcript.txt`（demo.sh 真实输出）、
-  `expiry-live-result.log`（19/19 真实 HTTP + 墙钟到期原始日志，被 `.gitignore`
-  的 `*.log` 规则忽略但保留在工作区）；
-- `.venv/` 为本地验证用虚拟环境（含已安装依赖），已被 `.gitignore` 忽略，不属于
-  交付源码；`__pycache__/` 同样忽略。
-- 核对方式与结论：
-  - `python -m py_compile` 全部源码/脚本通过；
-  - `scripts/selfcheck.py` → **13/13 PASS，SELFCHECK_PASS**（本地化 /docs 改动后
-    复跑仍全绿）；
-  - 真实 Uvicorn + `scripts/live_check.py` 快速阶段 → **15/15 PASS**；
-  - 真实墙钟 `--expiry` → **19/19 PASS，EXPIRY_EXIT=0**，观测到旧分钟桶按原分钟
-    自然到期（见 7.4 表格）；
-  - `curl /docs` 200 且 HTML 引用 `/static/swagger/...`，bundle/css 分别以
-    `text/javascript`、`text/css` 返回完整字节数；`/openapi.json` 含全部 10 条路径；
-  - `docker-compose.yml` 经 PyYAML 解析与结构断言（端口、build、healthcheck、
-    环境变量）；Dockerfile 健康检查单行命令用系统 Python 3.11 实跑退出码 0；
-  - `git status` 确认上述文件均在 `/workspace` 工作区（仓库初始提交为空，尚未
-    提交——按约定未经用户要求不创建 commit）。
+- 测试/演示：`scripts/selfcheck.py`、`scripts/live_check.py`、`scripts/demo.sh`；
+- 验证产物：`demo-transcript.txt`、`expiry-live-result.log`（被 `.gitignore` 的
+  `*.log` 规则忽略但保留在工作区）；
+- 本地验证用虚拟环境与 `__pycache__/` 均被 `.gitignore` 忽略，不属于交付源码。
 
 ## 9. 未完成项与限制（如实说明）
 
@@ -332,7 +425,11 @@ vip-troubleshoot now: 21 requests / 5 5xx   # 上报一笔 503 后
 3. **未做鉴权/限流/审计**：任务未要求；生产接入网关时应在前面加认证、配额与
    上报批量接口（当前为单笔 `POST /v1/records`，已预留清晰的批量扩展点）。
 4. **普通客户排名规则**采用窗口请求量（并列看 5xx、再看名字），这是确定性的
-   合理默认；若值班希望按“最近活跃”或 5xx 优先排序，只需改 `store.query` 中
-   `regular_rows` 的排序键，分区与对账不受影响。
-5. `?at_minute=` 与 `/v1/admin/reset`、`/v1/demo/seed` 是为可测试性和 /docs 演示
-   提供的只读回看/管理辅助接口；生产部署可按需要移除或加权限。
+   合理默认；若值班希望按“最近活跃”或 5xx 优先排序，只需改 `store._build_query`
+   中 `regular_rows` 的排序键，分区与对账不受影响。
+5. `?at_minute=`（stats 与 routes 两个查询接口均支持）与 `/v1/admin/reset`、
+   `/v1/demo/seed` 是为可测试性和 /docs 演示提供的只读回看/管理辅助接口；
+   生产部署可按需要移除或加权限。
+6. **未重跑约 5 分钟的 `live_check.py --expiry` 墙钟长测**：本次修改不涉及入库、
+   裁剪与到期路径（`ingest/_prune_locked/bounds_for` 均未改），确定性自测中的两组
+   到期检查仍全绿；上一轮 19/19 的墙钟到期实录保留在 `expiry-live-result.log`。

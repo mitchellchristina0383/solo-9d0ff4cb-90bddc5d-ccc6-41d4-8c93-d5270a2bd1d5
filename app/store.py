@@ -241,104 +241,128 @@ class MinuteStore:
             for m, cell in sorted(series.items())
         ]
 
-    def query(self, route: str, as_of: Optional[object] = None) -> dict:
-        low, high, cur = self.bounds_for(as_of)
+    def _snapshot_route_locked(
+        self, route: str
+    ) -> tuple[bool, Optional[DisplayConfig], dict[str, BucketMap]]:
+        """Capture one route's state while the caller holds the lock.
+
+        Only a cheap deep copy of the raw per-customer/per-minute cells is made
+        here; all expensive partitioning happens on the copy *outside* the lock
+        so that ingests for other routes are never blocked by a big query.
+        Configs are immutable frozen snapshots and can be shared directly.
+        """
+        explicit = route in self._configs
+        cfg = self._configs.get(route)
+        customer_map = self._routes.get(route)
+        cells: dict[str, BucketMap] = {}
+        if customer_map is not None:
+            for customer, buckets in customer_map.items():
+                cells[customer] = {m: [cell[0], cell[1]] for m, cell in buckets.items()}
+        return explicit, cfg, cells
+
+    def _build_query(
+        self,
+        route: str,
+        cur: int,
+        low: int,
+        high: int,
+        explicit: bool,
+        cfg: DisplayConfig,
+        customer_cells: dict[str, BucketMap],
+    ) -> dict:
+        """Pure, lock-free partition of a point-in-time route snapshot."""
         minutes = list(range(low, high + 1))
 
-        with self._lock:
-            explicit = route in self._configs
-            cfg = self._configs.get(route) or DisplayConfig(k=self.default_k)
-            customer_map = self._routes.get(route, {})
+        # Aggregate every customer's in-window cells, and the route
+        # level per-minute series, in one pass.
+        agg: dict[str, BucketMap] = {}
+        route_series = self._empty_series(low, high)
+        for customer, buckets in customer_cells.items():
+            per: BucketMap = {}
+            for m, cell in buckets.items():
+                if low <= m <= high:
+                    per[m] = cell
+                    route_series[m][0] += cell[0]
+                    route_series[m][1] += cell[1]
+            if per:
+                agg[customer] = per
 
-            # Aggregate every customer's in-window cells, and the route
-            # level per-minute series, in one pass.
-            agg: dict[str, BucketMap] = {}
-            route_series = self._empty_series(low, high)
-            for customer, buckets in customer_map.items():
-                per: BucketMap = {}
-                for m, cell in buckets.items():
-                    if low <= m <= high:
-                        per[m] = cell
-                        route_series[m][0] += cell[0]
-                        route_series[m][1] += cell[1]
-                if per:
-                    agg[customer] = per
+        cfg = cfg or DisplayConfig(k=self.default_k)
+        priority = list(cfg.priority_customers)
+        priority_set = set(priority)
 
-            priority = list(cfg.priority_customers)
-            priority_set = set(priority)
+        # Rank non-priority customers by window requests desc, then 5xx
+        # desc, then name asc -- deterministic and explainable.
+        regular_rows: list[tuple[str, int, int]] = []
+        for customer, per in agg.items():
+            if customer in priority_set:
+                continue
+            req = sum(cell[0] for cell in per.values())
+            err = sum(cell[1] for cell in per.values())
+            regular_rows.append((customer, req, err))
+        regular_rows.sort(key=lambda row: (-row[1], -row[2], row[0]))
 
-            # Rank non-priority customers by window requests desc, then 5xx
-            # desc, then name asc -- deterministic and explainable.
-            regular_rows: list[tuple[str, int, int]] = []
-            for customer, per in agg.items():
-                if customer in priority_set:
-                    continue
-                req = sum(cell[0] for cell in per.values())
-                err = sum(cell[1] for cell in per.values())
-                regular_rows.append((customer, req, err))
-            regular_rows.sort(key=lambda row: (-row[1], -row[2], row[0]))
+        regular_slots = max(0, cfg.k - len(priority))
+        top_regular = [name for name, _, _ in regular_rows[:regular_slots]]
 
-            regular_slots = max(0, cfg.k - len(priority))
-            top_regular = [name for name, _, _ in regular_rows[:regular_slots]]
+        # Display order: priority in configured order first (they always
+        # get a row, even with zero in-window traffic), then top regulars.
+        listed_names = priority + top_regular
+        listed_set = set(listed_names)
 
-            # Display order: priority in configured order first (they always
-            # get a row, even with zero in-window traffic), then top regulars.
-            listed_names = priority + top_regular
-            listed_set = set(listed_names)
+        customers_out: list[dict] = []
+        listed_req = listed_err = 0
+        listed_minute_series = self._empty_series(low, high)
 
-            customers_out: list[dict] = []
-            listed_req = listed_err = 0
-            listed_minute_series = self._empty_series(low, high)
-
-            for name in listed_names:
-                per = agg.get(name, {})
-                series = self._empty_series(low, high)
-                req = err = 0
-                for m in minutes:
-                    cell = per.get(m)
-                    if cell is not None:
-                        series[m][0] = cell[0]
-                        series[m][1] = cell[1]
-                        req += cell[0]
-                        err += cell[1]
-                    listed_minute_series[m][0] += series[m][0]
-                    listed_minute_series[m][1] += series[m][1]
-                customers_out.append(
-                    {
-                        "customer": name,
-                        "tier": "priority" if name in priority_set else "regular",
-                        "requests": req,
-                        "errors_5xx": err,
-                        "minute_series": self._points(series),
-                    }
-                )
-                listed_req += req
-                listed_err += err
-
-            # Everyone not individually listed shares one per-minute "other".
-            other_series = self._empty_series(low, high)
-            other_req = other_err = 0
-            for customer, per in agg.items():
-                if customer in listed_set:
-                    continue
-                for m, cell in per.items():
-                    other_series[m][0] += cell[0]
-                    other_series[m][1] += cell[1]
-                    other_req += cell[0]
-                    other_err += cell[1]
-
-            route_req = sum(cell[0] for cell in route_series.values())
-            route_err = sum(cell[1] for cell in route_series.values())
-
-            per_minute_match = all(
-                listed_minute_series[m][0] + other_series[m][0] == route_series[m][0]
-                and listed_minute_series[m][1] + other_series[m][1] == route_series[m][1]
-                for m in minutes
+        for name in listed_names:
+            per = agg.get(name, {})
+            series = self._empty_series(low, high)
+            req = err = 0
+            for m in minutes:
+                cell = per.get(m)
+                if cell is not None:
+                    series[m][0] = cell[0]
+                    series[m][1] = cell[1]
+                    req += cell[0]
+                    err += cell[1]
+                listed_minute_series[m][0] += series[m][0]
+                listed_minute_series[m][1] += series[m][1]
+            customers_out.append(
+                {
+                    "customer": name,
+                    "tier": "priority" if name in priority_set else "regular",
+                    "requests": req,
+                    "errors_5xx": err,
+                    "minute_series": self._points(series),
+                }
             )
-            totals_match = (
-                listed_req + other_req == route_req
-                and listed_err + other_err == route_err
-            )
+            listed_req += req
+            listed_err += err
+
+        # Everyone not individually listed shares one per-minute "other".
+        other_series = self._empty_series(low, high)
+        other_req = other_err = 0
+        for customer, per in agg.items():
+            if customer in listed_set:
+                continue
+            for m, cell in per.items():
+                other_series[m][0] += cell[0]
+                other_series[m][1] += cell[1]
+                other_req += cell[0]
+                other_err += cell[1]
+
+        route_req = sum(cell[0] for cell in route_series.values())
+        route_err = sum(cell[1] for cell in route_series.values())
+
+        per_minute_match = all(
+            listed_minute_series[m][0] + other_series[m][0] == route_series[m][0]
+            and listed_minute_series[m][1] + other_series[m][1] == route_series[m][1]
+            for m in minutes
+        )
+        totals_match = (
+            listed_req + other_req == route_req
+            and listed_err + other_err == route_err
+        )
 
         return {
             "route": route,
@@ -374,4 +398,63 @@ class MinuteStore:
                 "other_errors_5xx": other_err,
                 "total_errors_5xx": route_err,
             },
+        }
+
+    def query(self, route: str, as_of: Optional[object] = None) -> dict:
+        """Point-in-time view of one route for the 5-minute window.
+
+        The clock is read once and the raw cells are copied under the lock;
+        partitioning runs outside the lock so concurrent ingests (including
+        those for *other* routes) are never blocked by a large aggregation.
+        """
+        low, high, cur = self.bounds_for(as_of)
+        with self._lock:
+            explicit, cfg, customer_cells = self._snapshot_route_locked(route)
+        return self._build_query(route, cur, low, high, explicit, cfg, customer_cells)
+
+    def overview(self, as_of: Optional[object] = None) -> dict:
+        """Single point-in-time snapshot backing ``GET /v1/routes``.
+
+        Guarantees required by the on-call overview:
+
+        * The clock is read **once**: every returned row uses the same
+          five-minute window ``[as_of-4, as_of]`` even when the wall-clock
+          minute rolls over while the response is being assembled.
+        * The route set, per-route configs and raw cells are copied in one
+          short critical section, so a concurrent ``reset()`` (demo data
+          clearing) or ingest can never produce mixed old/new rows: the
+          response reflects either the state before or after that change,
+          never a blend.
+        * Route visibility: routes with an explicit config are always listed
+          (even with zero in-window traffic); every other route is listed only
+          if it has at least one in-window cell.
+        * The expensive per-route aggregation runs on the snapshots *outside*
+          the lock, so ingests keep being accepted while a big route is
+          summarized.
+        """
+        low, high, cur = self.bounds_for(as_of)
+        snapshots: list[tuple[str, bool, Optional[DisplayConfig], dict[str, BucketMap]]] = []
+        with self._lock:
+            for route in sorted(set(self._routes) | set(self._configs)):
+                explicit, cfg, cells = self._snapshot_route_locked(route)
+                has_window_traffic = any(
+                    low <= m <= high for buckets in cells.values() for m in buckets
+                )
+                if explicit or has_window_traffic:
+                    snapshots.append((route, explicit, cfg, cells))
+
+        rows = [
+            self._build_query(route, cur, low, high, explicit, cfg, cells)
+            for route, explicit, cfg, cells in snapshots
+        ]
+        return {
+            "window": {
+                "as_of_minute": cur,
+                "from_minute": low,
+                "to_minute": high,
+                "minutes": list(range(low, high + 1)),
+                "bucket_count": high - low + 1,
+            },
+            "routes": rows,
+            "count": len(rows),
         }

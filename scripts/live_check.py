@@ -212,6 +212,107 @@ def main() -> int:
         ok("final concurrency route reconciles", reconcile(final),
            json.dumps(final["reconciliation"]))
 
+        # ------------------------------------------------------- GET /v1/routes overview
+        print("== overview (GET /v1/routes) point-in-time semantics ==")
+        client.post("/v1/admin/reset")
+        ov_anchor = anchor_minute()
+        # Explicitly configured route with zero traffic: must still be listed.
+        r = client.put("/v1/routes/quiet-route/config",
+                       json={"k": 1, "priority_customers": ["watch"]})
+        ok("configure zero-traffic route", r.status_code == 200, r.text)
+        # Two traffic routes anchored to the same five-minute window.
+        for route, off, n in [("ov-a", 0, 5), ("ov-b", 2, 3)]:
+            for _ in range(n):
+                r = client.post("/v1/records", json={"route": route, "customer": "c",
+                                                      "status_code": 500 if off == 2 else 200,
+                                                      "minute": ov_anchor - off})
+                assert r.status_code == 202, r.text
+
+        body = client.get("/v1/routes").json()
+        rows = {row["route"]: row for row in body["routes"]}
+        ok("overview includes explicit zero-traffic route", "quiet-route" in rows
+           and rows["quiet-route"]["totals"] == {"requests": 0, "errors_5xx": 0},
+           json.dumps(body.get("routes")))
+        ok("overview includes in-window traffic routes",
+           {"ov-a", "ov-b"} <= set(rows), json.dumps(list(rows)))
+        ok("overview totals match seeded counts",
+           rows["ov-a"]["totals"] == {"requests": 5, "errors_5xx": 0}
+           and rows["ov-b"]["totals"] == {"requests": 3, "errors_5xx": 3},
+           json.dumps({k: rows[k]["totals"] for k in ("ov-a", "ov-b")}))
+        ok("overview preserves per-row fields",
+           all(set(row) == {"route", "config", "totals", "reconciliation"}
+               for row in body["routes"]), "row schema changed")
+        win = body["window"]
+        ok("overview annotates the shared 5-minute window",
+           win["bucket_count"] == 5 and win["from_minute"] == win["as_of_minute"] - 4
+           and win["to_minute"] == win["as_of_minute"]
+           and win["minutes"] == list(range(win["from_minute"], win["to_minute"] + 1)),
+           json.dumps(win))
+        # Every row's own stats query at the same horizon matches the overview row.
+        consistent = True
+        for row in body["routes"]:
+            st = client.get(f"/v1/routes/{row['route']}/stats",
+                            params={"at_minute": win["as_of_minute"]}).json()
+            if st["window"]["as_of_minute"] != win["as_of_minute"]:
+                consistent = False
+            if st["totals"] != row["totals"] or not st["reconciliation"]["match"]:
+                consistent = False
+        ok("each overview row matches stats at the pinned window", consistent)
+        # Replay horizon on the overview itself.
+        replay = client.get("/v1/routes", params={"at_minute": ov_anchor}).json()
+        ok("overview honors at_minute replay",
+           replay["window"]["as_of_minute"] == ov_anchor
+           and {r["route"] for r in replay["routes"]} == {"quiet-route", "ov-a", "ov-b"},
+           json.dumps(replay.get("window")))
+        # Bad at_minute is a 422 like the stats endpoint.
+        bad = client.get("/v1/routes", params={"at_minute": "not-a-minute"})
+        ok("overview rejects bad at_minute with 422", bad.status_code == 422
+           and bad.json()["detail"]["code"] == "BAD_AS_OF", bad.text)
+
+        # Hammer the overview while resetting/reseeding: every response must be
+        # internally coherent (all rows share the announced window and
+        # reconcile), never a half-cleared blend or a 5xx.
+        overview_errors: list[str] = []
+        stop_ov = threading.Event()
+
+        def overview_worker() -> None:
+            try:
+                while not stop_ov.is_set():
+                    r = client.get("/v1/routes")
+                    if r.status_code != 200:
+                        overview_errors.append(f"status {r.status_code}: {r.text[:120]}")
+                        continue
+                    b = r.json()
+                    w = b["window"]
+                    for row in b["routes"]:
+                        if row["reconciliation"].get("match") is not True:
+                            overview_errors.append(f"unreconciled row {row}")
+                    if w["to_minute"] - w["from_minute"] != 4 or len(w["minutes"]) != 5:
+                        overview_errors.append(f"bad window {w}")
+            except Exception as exc:  # noqa: BLE001
+                overview_errors.append(repr(exc))
+
+        ov_threads = [threading.Thread(target=overview_worker) for _ in range(3)]
+        for t in ov_threads:
+            t.start()
+        deadline = time.time() + 6
+        i = 0
+        while time.time() < deadline:
+            client.post("/v1/admin/reset")
+            client.put("/v1/routes/quiet-route/config",
+                       json={"k": 1, "priority_customers": ["watch"]})
+            m = int(time.time() // 60)
+            for _ in range(3):
+                client.post("/v1/records", json={"route": f"churn-{i % 4}", "customer": "c",
+                                                  "status_code": 200, "minute": m})
+            i += 1
+            time.sleep(0.05)
+        stop_ov.set()
+        for t in ov_threads:
+            t.join(timeout=10)
+        ok("hundreds of overviews under concurrent reset/reseed stay coherent",
+           not overview_errors, "; ".join(overview_errors[:3]))
+
         # ------------------------------------------------------- real expiry wait
         if RUN_EXPIRY:
             exp_route = "live-expiry"

@@ -31,6 +31,7 @@ import os
 import random
 import sys
 import threading
+import time
 import traceback
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -492,6 +493,229 @@ def main() -> int:
         assert_eq(client.get("/v1/routes").json()["count"], 0)
 
     check("demo seed produces a reconciled scenario; reset clears", t_demo)
+
+    print("== 9. GET /v1/routes point-in-time overview ==")
+
+    def t_overview_visibility_and_window():
+        # Fresh, isolated app so the assertions below are exact.
+        oclock = FakeClock(20_000_000)
+        oapp = create_app(clock_minute=oclock, default_k=5)
+        oc = TestClient(oapp)
+        cur = oclock.t
+
+        # An explicitly configured route with NO traffic at all must be listed.
+        r = oc.put("/v1/routes/quiet-configured/config",
+                   json={"k": 2, "priority_customers": ["watch-customer"]})
+        assert_eq(r.status_code, 200)
+        # A route whose only data sits outside the current 5-minute window
+        # (it expired) must NOT be listed unless explicitly configured.
+        for _ in range(3):
+            post = oc.post("/v1/records", json={"route": "expired-only", "customer": "c",
+                                                 "status_code": 200, "minute": cur - 5})
+            assert_eq(post.status_code, 422, "minute outside window must be rejected")
+        # Seed it directly into the store with an older clock-independent cell
+        # by temporarily writing an out-of-window bucket through the store API
+        # is impossible; instead ingest in-window then advance the clock.
+        for _ in range(4):
+            post = oc.post("/v1/records", json={"route": "expired-only", "customer": "c",
+                                                 "status_code": 500, "minute": cur - 4})
+            assert_eq(post.status_code, 202)
+        # A normal in-window traffic route (no explicit config) must be listed.
+        for _ in range(2):
+            post = oc.post("/v1/records", json={"route": "busy-route", "customer": "c1",
+                                                 "status_code": 200, "minute": cur})
+            assert_eq(post.status_code, 202)
+
+        body = oc.get("/v1/routes").json()
+        names = [row["route"] for row in body["routes"]]
+        assert_eq(sorted(names), ["busy-route", "expired-only", "quiet-configured"],
+                  "before rollover all three routes visible")
+        # Response annotates the exact five-minute window used by every row.
+        assert_eq(body["window"]["from_minute"], cur - 4, "window from")
+        assert_eq(body["window"]["to_minute"], cur, "window to")
+        assert_eq(body["window"]["as_of_minute"], cur, "window as_of")
+        assert_eq(body["window"]["bucket_count"], 5, "five buckets")
+        assert_eq(body["window"]["minutes"], list(range(cur - 4, cur + 1)), "window minutes")
+        # Existing per-row fields are preserved.
+        by_name = {row["route"]: row for row in body["routes"]}
+        quiet = by_name["quiet-configured"]
+        assert_eq(quiet["totals"], {"requests": 0, "errors_5xx": 0}, "zero-traffic configured row")
+        assert_eq(quiet["config"]["source"], "explicit", "explicit config surfaced")
+        assert_eq(quiet["config"]["priority_customers"], ["watch-customer"])
+        assert_eq(quiet["reconciliation"], {"match": True}, "reconciliation flag preserved")
+        busy = by_name["busy-route"]
+        assert_eq(busy["totals"], {"requests": 2, "errors_5xx": 0}, "in-window totals")
+        assert_eq(busy["config"]["source"], "default", "default config for unconfigured route")
+        exp = by_name["expired-only"]
+        assert_eq(exp["totals"], {"requests": 4, "errors_5xx": 4}, "boundary bucket still in window")
+
+        # Advance five minutes: expired-only's cells leave the window and the
+        # route has no explicit config, so it drops out. The configured route
+        # stays listed with zeros; busy-route's data also expired so it drops.
+        oclock.advance(5)
+        body2 = oc.get("/v1/routes").json()
+        names2 = [row["route"] for row in body2["routes"]]
+        assert_eq(names2, ["quiet-configured"],
+                  f"after expiry only explicitly configured routes remain, got {names2}")
+        assert_eq(body2["window"]["from_minute"], cur + 1, "new window from")
+        assert_eq(body2["window"]["to_minute"], cur + 5, "new window to")
+        only = body2["routes"][0]
+        assert_eq(only["totals"], {"requests": 0, "errors_5xx": 0}, "configured row zeroed")
+        assert_eq(only["config"]["source"], "explicit")
+
+        # at_minute replay on the overview uses the requested read horizon.
+        replay = oc.get(f"/v1/routes?at_minute={cur}").json()
+        assert_eq(replay["window"]["as_of_minute"], cur, "replay as_of")
+        assert_eq(sorted(row["route"] for row in replay["routes"]),
+                  ["busy-route", "expired-only", "quiet-configured"], "replay visibility")
+
+    def t_overview_one_window_across_minute_roll():
+        # Clock that returns T on its first call of a request and T+1 on every
+        # later call. The old implementation read the clock once for the route
+        # set and again per route, so rows landed in different windows; the
+        # snapshot implementation must pin every row to the first reading.
+        base = 30_000_000
+
+        class FlipClock:
+            def __init__(self):
+                self.calls = 0
+
+            def __call__(self):
+                v = base if self.calls == 0 else base + 1
+                self.calls += 1
+                return v
+
+        fclock = FlipClock()
+        fapp = create_app(clock_minute=fclock, default_k=5)
+        fc = TestClient(fapp)
+        for route, minute, n in [("r-a", base, 5), ("r-b", base - 1, 7), ("r-c", base, 3)]:
+            for _ in range(n):
+                resp = fc.post("/v1/records", json={"route": route, "customer": "c",
+                                                     "status_code": 200, "minute": minute})
+                assert_eq(resp.status_code, 202)
+        fclock.calls = 0  # arm the flip for the overview request
+        body = fc.get("/v1/routes").json()
+        # Every row must be built on the window pinned at the first clock read.
+        assert_eq(body["window"]["as_of_minute"], base, "overview pins first clock reading")
+        assert_eq(body["window"]["from_minute"], base - 4)
+        assert_eq(body["window"]["to_minute"], base)
+        totals = {row["route"]: row["totals"]["requests"] for row in body["routes"]}
+        assert_eq(totals, {"r-a": 5, "r-b": 7, "r-c": 3},
+                  "all rows counted against the same pinned window")
+        # The matching single-route query with the same horizon agrees exactly.
+        for route, n in totals.items():
+            st = fc.get(f"/v1/routes/{route}/stats", params={"at_minute": base}).json()
+            assert_eq(st["total_requests"], n, f"overview row matches stats for {route}")
+            assert_eq(st["window"]["as_of_minute"], base)
+
+    def t_overview_snapshot_survives_reset():
+        # Gate the store so the reset fires while overview aggregation is in
+        # flight (after the snapshot was taken, before building finishes).
+        gate = threading.Event()
+        sclock = FakeClock(40_000_000)
+        sapp = create_app(clock_minute=sclock, default_k=5)
+        store = sapp.state.store
+        cur = sclock.t
+        sc = TestClient(sapp)
+        for route, n in [("hot-a", 6), ("hot-b", 4)]:
+            store.update_config(route, 1, [])
+            for i in range(n):
+                store.ingest(route, f"c{i}", 200, cur - (i % 5))
+
+        original_build = store._build_query
+
+        def gated_build(route, *args, **kwargs):
+            if route == "hot-a":
+                gate.set()  # allow the reset thread to run mid-aggregation
+                time.sleep(0.15)
+            return original_build(route, *args, **kwargs)
+
+        store._build_query = gated_build  # type: ignore[method-assign]
+        errors: list[BaseException] = []
+
+        def reset_worker():
+            try:
+                assert gate.wait(timeout=5)
+                store.reset()  # clear everything while hot-b is still pending
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        t = threading.Thread(target=reset_worker)
+        t.start()
+        body = sc.get("/v1/routes").json()
+        t.join(timeout=10)
+        assert_true(not t.is_alive(), "reset worker hung")
+        assert_eq(errors, [], f"reset worker errors: {errors}")
+        # The response is a coherent pre-reset snapshot: both routes present,
+        # full counts, every row reconciled -- never a half-cleared blend.
+        rows = {row["route"]: row for row in body["routes"]}
+        assert_eq(sorted(rows), ["hot-a", "hot-b"], "snapshot keeps pre-reset route set")
+        assert_eq(rows["hot-a"]["totals"]["requests"], 6, "pre-reset hot-a count preserved")
+        assert_eq(rows["hot-b"]["totals"]["requests"], 4, "pre-reset hot-b count preserved")
+        assert_true(all(row["reconciliation"]["match"] for row in body["routes"]),
+                    "all snapshot rows reconcile despite concurrent reset")
+        # A later overview reflects the post-reset world: nothing remains
+        # (the explicit configs were cleared by reset as well).
+        after = sc.get("/v1/routes").json()
+        assert_eq(after["count"], 0, "post-reset overview is empty")
+        assert_eq(after["routes"], [])
+
+    def t_overview_aggregation_does_not_block_ingest():
+        # While a large route is being aggregated outside the lock, ingests for
+        # a *different* route must keep completing. A stall inside _build_query
+        # therefore must not delay a concurrent ingest beyond the sleep itself.
+        aclock = FakeClock(50_000_000)
+        aapp = create_app(clock_minute=aclock, default_k=5)
+        astore = aapp.state.store
+        cur = aclock.t
+        # Make "big-route" expensive to aggregate: many customers.
+        for i in range(400):
+            astore.ingest("big-route", f"cust-{i}", 200, cur - (i % 5))
+        original_build = astore._build_query
+        entered = threading.Event()
+
+        def slow_build(route, *args, **kwargs):
+            if route == "big-route":
+                entered.set()
+                time.sleep(0.4)
+            return original_build(route, *args, **kwargs)
+
+        astore._build_query = slow_build  # type: ignore[method-assign]
+        ingest_errors: list[str] = []
+
+        def overview_call():
+            try:
+                astore.overview()
+            except BaseException as exc:  # noqa: BLE001
+                ingest_errors.append(f"overview: {exc!r}")
+
+        worker = threading.Thread(target=overview_call)
+        worker.start()
+        assert_true(entered.wait(timeout=5), "overview never entered aggregation")
+        # Aggregation is now in progress and off the lock: ingest must not block.
+        t0 = time.monotonic()
+        ack = astore.ingest("other-route", "live-customer", 503, cur)
+        waited = time.monotonic() - t0
+        worker.join(timeout=10)
+        assert_true(not worker.is_alive(), "overview worker hung")
+        assert_eq(ingest_errors, [], f"overview errors: {ingest_errors}")
+        assert_true(waited < 0.25,
+                    f"ingest blocked for {waited:.3f}s while big route was aggregating")
+        assert_eq(ack["accepted"], 1)
+        # The concurrent ingest lands in a subsequent overview for other-route.
+        follow = astore.overview()
+        other = next(r for r in follow["routes"] if r["route"] == "other-route")
+        assert_eq((other["totals"]["requests"], other["totals"]["errors_5xx"]), (1, 1),
+                  "other-route ingest accepted during big-route aggregation")
+
+    check("overview: explicit routes always listed, others only with window traffic",
+          t_overview_visibility_and_window)
+    check("overview: one shared 5-minute window across a minute rollover",
+          t_overview_one_window_across_minute_roll)
+    check("overview: point-in-time snapshot stays coherent when data is reset",
+          t_overview_snapshot_survives_reset)
+    check("overview: aggregating a big route does not block other-route ingests",
+          t_overview_aggregation_does_not_block_ingest)
 
     print(f"\nSELFCHECK RESULT: {PASS} passed, {FAIL} failed")
     if FAIL:
